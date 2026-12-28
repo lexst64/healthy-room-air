@@ -133,3 +133,6 @@ cython_debug/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# trained models
+models/
