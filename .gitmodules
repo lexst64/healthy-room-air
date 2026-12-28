@@ -1,0 +1,4 @@
+[submodule "boptestGymService"]
+	path = boptestGymService
+	url = https://github.com/ibpsa/project1-boptest-gym.git
+	branch = boptest-gym-service
