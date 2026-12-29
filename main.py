@@ -77,12 +77,14 @@ class Boptest:
         self.url = url.rstrip("/")
         self.testid = testid
 
-    def _call(self, method, path, timeout=300, **kw):
+    def _call(self, method, path, timeout=300, expect_json=True, **kw):
         r = requests.request(method, f"{self.url}{path}", timeout=timeout, **kw)
         try:
             body = r.json()
         except ValueError:
             r.raise_for_status()
+            if not expect_json:
+                return r.text
             raise
         if r.status_code >= 400:
             raise RuntimeError(f"{method} {path} failed: {body}")
@@ -147,7 +149,7 @@ class Boptest:
         if not self.testid:
             return
         try:
-            self._call("PUT", f"/stop/{self.testid}", timeout=30)
+            self._call("PUT", f"/stop/{self.testid}", timeout=30, expect_json=False)
         except Exception as exc:
             print(f"(could not stop test case {self.testid}: {exc})", file=sys.stderr)
 

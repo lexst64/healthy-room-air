@@ -14,8 +14,10 @@ Environment design:
          winter without triggering the baseline 12 C chiller cooling loop.
       By default (`gate_unoccupied=True`), overrides are only active during
       HVAC occupied hours (06:00-19:00); outside occupied hours, all three
-      overrides are explicitly deactivated so baseline zero-OA setback and
-      35 C morning warm-up run untouched.
+      overrides are explicitly deactivated and unoccupied steps are collapsed
+      (fast-forwarded internally in `reset()`/`step()`) so baseline zero-OA
+      setback and 35 C morning warm-up run untouched while SAC only trains on
+      actionable occupied transitions.
   - Observations (23 features, all normalized to [-1, 1]):
       * Cyclic time of day: sin(2*pi*t/86400), cos(2*pi*t/86400)
       * 5 zone CO2 concentrations [ppm]
@@ -251,6 +253,8 @@ class OfficeCO2Env(BoptestGymEnv):
         self.gate_unoccupied = bool(gate_unoccupied)
 
         self.last_res: dict = {}
+        self.last_action_res: dict = {}
+        self.last_skipped_res: list[dict] = []
         self._prev_oa: float = 0.0
         self._prev_tsup_set: float = self.tsup_min_k
         self._prev_override_active: bool = False
@@ -284,6 +288,43 @@ class OfficeCO2Env(BoptestGymEnv):
             dtype=np.float32,
         )
 
+    def _sync_kpis(self) -> None:
+        """Sync KPI baseline to current BOPTEST cumulative KPIs (excluding skipped unoccupied steps)."""
+        kpis = self.get_kpis()
+        cost = float(kpis.get("cost_tot") or 0.0)
+        tdis = float(kpis.get("tdis_tot") or 0.0)
+        idis = float(kpis.get("idis_tot") or 0.0)
+        self._prev_kpis = {"cost_tot": cost, "tdis_tot": tdis, "idis_tot": idis}
+        self.objective_integrand = (
+            self.w_cost * cost + self.w_tdis * tdis + self.w_idis * idis
+        )
+
+    def _advance_unoccupied(self, res: dict) -> tuple[dict, list[dict]]:
+        """Fast-forward BOPTEST under baseline control while outside occupied hours."""
+        skipped: list[dict] = []
+        if not self.gate_unoccupied:
+            return res, skipped
+
+        u_inactive = ahu_command(
+            0.0,
+            self.tsup_min_k,
+            active=False,
+            tsup_min_k=self.tsup_min_k,
+            tsup_max_k=self.tsup_max_k,
+        )
+        while not is_occupied_time(res["time"]) and not self.compute_truncated(res, 0.0):
+            res = self._bop.advance(u_inactive)
+            skipped.append(res)
+
+        if skipped:
+            self.last_res = res
+            self._prev_oa = 0.0
+            self._prev_tsup_set = self.tsup_min_k
+            self._prev_override_active = False
+            self._sync_kpis()
+
+        return res, skipped
+
     def reset(self, seed=None, options=None):
         self._prev_oa = 0.0
         self._prev_tsup_set = self.tsup_min_k
@@ -291,6 +332,8 @@ class OfficeCO2Env(BoptestGymEnv):
         self._upper_co2_ppm = DEFAULT_UPPER_CO2_PPM
         self._prev_kpis = {"cost_tot": 0.0, "tdis_tot": 0.0, "idis_tot": 0.0}
         self._last_reward_terms = {}
+        self.last_action_res = {}
+        self.last_skipped_res = []
         self.episode_reward_terms = {
             "cost": 0.0,
             "tdis": 0.0,
@@ -299,7 +342,15 @@ class OfficeCO2Env(BoptestGymEnv):
             "smooth": 0.0,
             "total": 0.0,
         }
-        return super().reset(seed=seed, options=options)
+        obs, info = super().reset(seed=seed, options=options)
+        if self.gate_unoccupied and self.last_res and not is_occupied_time(self.last_res["time"]):
+            res, skipped = self._advance_unoccupied(self.last_res)
+            self.last_skipped_res = skipped
+            if skipped:
+                obs = self.get_observations(res)
+                info = dict(info)
+                info["skipped_steps"] = len(skipped)
+        return obs, info
 
     def get_observations(self, res):
         self.last_res = res
@@ -331,6 +382,8 @@ class OfficeCO2Env(BoptestGymEnv):
         )
         res = self._bop.advance(u)
         self.last_res = res
+        self.last_action_res = res
+        self.last_skipped_res = []
 
         effective_oa = oa_cmd if override_active else 0.0
         effective_tsup = tsup_cmd if override_active else self.tsup_min_k
@@ -355,6 +408,13 @@ class OfficeCO2Env(BoptestGymEnv):
 
         terminated = self.compute_terminated(res, reward)
         truncated = self.compute_truncated(res, reward)
+
+        if self.gate_unoccupied and not (terminated or truncated) and not is_occupied_time(res["time"]):
+            res, skipped = self._advance_unoccupied(res)
+            self.last_skipped_res = skipped
+            terminated = self.compute_terminated(res, reward)
+            truncated = self.compute_truncated(res, reward)
+
         observations = self.get_observations(res)
         info = {
             "oa_u": effective_oa,
@@ -363,6 +423,7 @@ class OfficeCO2Env(BoptestGymEnv):
             "tsup_set_c": (effective_tsup - 273.15) if override_active else float("nan"),
             "tsup_cmd_c": tsup_cmd - 273.15,
             "override_active": override_active,
+            "skipped_steps": len(self.last_skipped_res),
             "reward_terms": dict(self._last_reward_terms),
         }
 
@@ -545,20 +606,50 @@ def make_vec_env(
     return VecMonitor(vec_env)
 
 
+def _build_eval_row(
+    meas: dict,
+    oa_u: float,
+    tsup_c: float,
+    override_active: bool,
+) -> dict:
+    row = {
+        "time": meas["time"],
+        "boosting": int(override_active and oa_u > 0.5),
+        "oa_u": oa_u,
+        "tsup_set_c": float(tsup_c) if override_active else "",
+        "override_active": int(override_active),
+        "co2_max": max(
+            (meas[f"hvac_reaZon{z}_CO2Zon_y"] for z in ZONES),
+            default=float("nan"),
+        ),
+    }
+    for point in LOG_POINTS:
+        row[point] = meas.get(point, "")
+    return row
+
+
 def evaluate_and_log(model: SAC, env: gym.Env, csv_path: Path) -> tuple[float, dict]:
     """Run one deterministic episode and save a CSV compatible with plot_results.py."""
     obs, _ = env.reset()
     terminated = False
     truncated = False
     total_reward = 0.0
+    rl_steps = 0
     oa_actions: list[float] = []
     oa_active_actions: list[float] = []
     tsup_active_c: list[float] = []
     rows: list[dict] = []
 
+    for skipped_meas in getattr(env.unwrapped, "last_skipped_res", []):
+        oa_actions.append(0.0)
+        rows.append(
+            _build_eval_row(skipped_meas, oa_u=0.0, tsup_c=float("nan"), override_active=False)
+        )
+
     while not (terminated or truncated):
         action, _ = model.predict(obs, deterministic=True)
         obs, reward, terminated, truncated, info = env.step(action)
+        rl_steps += 1
         total_reward += float(reward)
         oa_u = float(info["oa_u"])
         override_active = bool(info.get("override_active", True))
@@ -568,21 +659,17 @@ def evaluate_and_log(model: SAC, env: gym.Env, csv_path: Path) -> tuple[float, d
             oa_active_actions.append(oa_u)
             tsup_active_c.append(float(tsup_c))
 
-        meas = env.unwrapped.last_res
-        row = {
-            "time": meas["time"],
-            "boosting": int(override_active and oa_u > 0.5),
-            "oa_u": oa_u,
-            "tsup_set_c": float(tsup_c) if override_active else "",
-            "override_active": int(override_active),
-            "co2_max": max(
-                (meas[f"hvac_reaZon{z}_CO2Zon_y"] for z in ZONES),
-                default=float("nan"),
-            ),
-        }
-        for point in LOG_POINTS:
-            row[point] = meas.get(point, "")
-        rows.append(row)
+        action_meas = getattr(env.unwrapped, "last_action_res", None) or env.unwrapped.last_res
+        rows.append(
+            _build_eval_row(
+                action_meas, oa_u=oa_u, tsup_c=tsup_c, override_active=override_active
+            )
+        )
+        for skipped_meas in getattr(env.unwrapped, "last_skipped_res", []):
+            oa_actions.append(0.0)
+            rows.append(
+                _build_eval_row(skipped_meas, oa_u=0.0, tsup_c=float("nan"), override_active=False)
+            )
 
     kpis = env.unwrapped.get_kpis()
     reward_terms = getattr(env.unwrapped, "episode_reward_terms", {})
@@ -593,7 +680,7 @@ def evaluate_and_log(model: SAC, env: gym.Env, csv_path: Path) -> tuple[float, d
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"\nEvaluation finished ({len(rows)} steps):")
+    print(f"\nEvaluation finished ({len(rows)} sim steps, {rl_steps} RL steps):")
     print(f"  Episode return : {total_reward:.3f}")
     if reward_terms:
         terms_str = " | ".join(f"{k}={v:.3f}" for k, v in reward_terms.items())
