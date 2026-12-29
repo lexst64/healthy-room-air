@@ -52,7 +52,6 @@ import time
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
-import requests
 from stable_baselines3 import SAC
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
 
@@ -60,7 +59,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "boptestGymService"))
 
 from boptestGymEnv import BoptestGymEnv, NormalizedActionWrapper  # noqa: E402
-from main import LOG_POINTS, OCC_END_H, OCC_START_H, ZONES  # noqa: E402
+from main import Boptest, LOG_POINTS, OCC_END_H, OCC_START_H, ZONES, summarize  # noqa: E402
 
 URL = "http://127.0.0.1:8000"
 TESTCASE = "multizone_office_simple_air"
@@ -185,20 +184,15 @@ def ahu_command(
 
 
 def query_forecast_features(
-    url: str,
-    testid: str,
+    bop: Boptest,
     fallback_tdry: float = 283.15,
 ) -> tuple[float, float, float, float, float]:
     """Query BOPTEST for step-independent 0h/1h/2h occupancy, 1h TDryBul, and UpperCO2."""
-    fc = requests.put(
-        f"{url}/forecast/{testid}",
-        json={
-            "point_names": FORECAST_POINTS,
-            "horizon": FORECAST_HORIZON_S,
-            "interval": FORECAST_INTERVAL_S,
-        },
-        timeout=60,
-    ).json()["payload"]
+    fc = bop.forecast(
+        point_names=FORECAST_POINTS,
+        horizon=FORECAST_HORIZON_S,
+        interval=FORECAST_INTERVAL_S,
+    )
 
     occ = fc.get("Occupancy[cor]") or [0.0, 0.0, 0.0]
     occ_0h = float(occ[0]) if len(occ) > 0 else 0.0
@@ -267,6 +261,7 @@ class OfficeCO2Env(BoptestGymEnv):
         self._stopped = False
 
         super().__init__(*args, **kwargs)
+        self._bop = Boptest(self.url, testid=self.testid)
 
         # Restrict occupied TSupSet action bounds to [tsup_min_k, tsup_max_k] (default 12-24 C)
         # so NormalizedActionWrapper maps [-1, 1] directly to the useful occupied range.
@@ -311,7 +306,7 @@ class OfficeCO2Env(BoptestGymEnv):
         base_obs = super().get_observations(res)
         fallback_tdry = float(res.get("weaSta_reaWeaTDryBul_y", 283.15))
         occ_0h, occ_1h, occ_2h, tdry_1h, upper_co2 = query_forecast_features(
-            self.url, self.testid, fallback_tdry=fallback_tdry
+            self._bop, fallback_tdry=fallback_tdry
         )
         self._upper_co2_ppm = upper_co2
         extra = np.array(
@@ -334,9 +329,7 @@ class OfficeCO2Env(BoptestGymEnv):
             tsup_min_k=self.tsup_min_k,
             tsup_max_k=self.tsup_max_k,
         )
-        res = requests.post(
-            f"{self.url}/advance/{self.testid}", json=u, timeout=300
-        ).json()["payload"]
+        res = self._bop.advance(u)
         self.last_res = res
 
         effective_oa = oa_cmd if override_active else 0.0
@@ -440,18 +433,18 @@ class OfficeCO2Env(BoptestGymEnv):
             self.episode_reward_terms[k] = self.episode_reward_terms.get(k, 0.0) + v
         return total
 
+    def get_kpis(self):
+        return self._bop.kpi()
+
     def get_reward(self):
         # Kept for BoptestGymEnv.get_summary() introspection compatibility
         return float(self._last_reward_terms.get("total", 0.0))
 
     def stop(self):
-        if self._stopped or not getattr(self, "testid", None):
+        if self._stopped or not getattr(self, "_bop", None):
             return
         self._stopped = True
-        try:
-            requests.put(f"{self.url}/stop/{self.testid}", timeout=30)
-        except Exception as exc:
-            print(f"(could not stop testid {self.testid}: {exc})", file=sys.stderr)
+        self._bop.stop()
 
     def close(self):
         self.stop()
@@ -643,8 +636,6 @@ def run_sac_scenario(
     Uses the exact same observation features, cyclic time encoding, normalization,
     action scaling, and unoccupied gating as `OfficeCO2Env`.
     """
-    from main import Boptest, summarize  # local import keeps module load light
-
     model = SAC.load(model_path)
     base_keys = list(OBSERVATIONS.keys())
     extra_bounds = build_extra_obs_bounds(tsup_min_k, tsup_max_k)
@@ -675,7 +666,7 @@ def run_sac_scenario(
                 if override_active:
                     fallback_tdry = float(meas.get("weaSta_reaWeaTDryBul_y", 283.15))
                     occ_0h, occ_1h, occ_2h, tdry_1h, _ = query_forecast_features(
-                        bop.url, bop.testid, fallback_tdry=fallback_tdry
+                        bop, fallback_tdry=fallback_tdry
                     )
                     base_vals = [
                         step_time_s % float(obs_high[0]) if k == "time" else float(meas[k])

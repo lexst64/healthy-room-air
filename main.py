@@ -73,12 +73,12 @@ LOG_POINTS = [
 
 
 class Boptest:
-    def __init__(self, url):
+    def __init__(self, url, testid=None):
         self.url = url.rstrip("/")
-        self.testid = None
+        self.testid = testid
 
-    def _call(self, method, path, **kw):
-        r = requests.request(method, f"{self.url}{path}", timeout=300, **kw)
+    def _call(self, method, path, timeout=300, **kw):
+        r = requests.request(method, f"{self.url}{path}", timeout=timeout, **kw)
         try:
             body = r.json()
         except ValueError:
@@ -128,14 +128,28 @@ class Boptest:
     def advance(self, u):
         return self._call("POST", f"/advance/{self.testid}", json=u)["payload"]
 
+    def forecast(self, point_names, horizon, interval):
+        return self._call(
+            "PUT",
+            f"/forecast/{self.testid}",
+            json={
+                "point_names": point_names,
+                "horizon": horizon,
+                "interval": interval,
+            },
+            timeout=60,
+        )["payload"]
+
     def kpi(self):
         return self._call("GET", f"/kpi/{self.testid}")["payload"]
 
     def stop(self):
+        if not self.testid:
+            return
         try:
-            self._call("PUT", f"/stop/{self.testid}")
+            self._call("PUT", f"/stop/{self.testid}", timeout=30)
         except Exception as exc:
-            print(f"(could not stop test case: {exc})", file=sys.stderr)
+            print(f"(could not stop test case {self.testid}: {exc})", file=sys.stderr)
 
 
 class BaselineController:
