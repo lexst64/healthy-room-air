@@ -39,6 +39,9 @@ import requests
 TESTCASE = "multizone_office_simple_air"
 ZONES = ["Cor", "Eas", "Nor", "Sou", "Wes"]
 OCC_START_H, OCC_END_H = 6.0, 19.0  # HVAC occupied period from the docs
+# Middle floor zone areas from BOPTEST docs (p. 1): Cor + 2*(Nor/Sou) + 2*(Eas/Wes)
+TOTAL_FLOOR_AREA_M2 = 984.672 + 2.0 * 207.58 + 2.0 * 131.416  # 1662.664 m2
+DEFAULT_UPPER_CO2_PPM = 894.0  # BOPTEST multizone_office_simple_air UpperCO2[*]
 
 LOG_POINTS = [
     "hvac_reaZonCor_CO2Zon_y",  # CO2 core zone [ppm]
@@ -63,6 +66,8 @@ LOG_POINTS = [
     "hvac_reaAhu_TRet_y",  # return air temperature [K]
     "hvac_reaAhu_TSup_y",  # supply air temperature [K] after the coils
     "hvac_reaAhu_PFanSup_y",  # supply fan power [W]
+    "hvac_reaAhu_PPumHea_y",  # AHU heating coil pump power [W]
+    "hvac_reaAhu_PPumCoo_y",  # AHU cooling coil pump power [W]
     "heaPum_reaPHeaPum_y",  # heat pump power (makes hot water for heating) [W]
     "heaPum_reaPPumDis_y",  # hot water distribution pump power [W]
     "chi_reaPChi_y",  # chiller power (makes cold water for cooling) [W]
@@ -70,6 +75,32 @@ LOG_POINTS = [
     "weaSta_reaWeaTDryBul_y",  # outside air temperature [K]
     "weaSta_reaWeaWinSpe_y",  # outside wind speed [m/s]
 ]
+
+
+def kpi_sidecar_path(csv_path: str | Path) -> Path:
+    """Return the companion JSON path where official BOPTEST KPIs are persisted."""
+    p = Path(csv_path)
+    return p.with_name(f"{p.stem}_kpi.json")
+
+
+def save_kpi_sidecar(
+    csv_path: str | Path,
+    kpi: dict | None,
+    meta: dict | None = None,
+) -> Path | None:
+    """Persist official BOPTEST KPIs alongside a simulation CSV for offline analysis."""
+    if not csv_path or kpi is None:
+        return None
+    out_path = kpi_sidecar_path(csv_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(kpi)
+    if payload.get("ener_tot") is not None:
+        payload["ener_kWh"] = float(payload["ener_tot"]) * TOTAL_FLOOR_AREA_M2
+    if meta:
+        payload["_meta"] = dict(meta)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    return out_path
 
 
 class Boptest:
@@ -120,6 +151,7 @@ class Boptest:
         body = self._call(
             "PUT",
             f"/scenario/{self.testid}",
+            timeout=600,
             json={"time_period": time_period, "electricity_price": electricity_price},
         )
         return body.get("payload") or {}
@@ -234,6 +266,7 @@ def run(
     sched_start: float = 7.0,
     sched_end: float = 18.0,
     out: str | Path | None = "co2_threshold_log.csv",
+    record_step_kpis: bool = False,
     verbose: bool = True,
 ):
     """Run a BOPTEST simulation and return ``(rows, kpi)``.
@@ -289,6 +322,18 @@ def run(
             row["co2_max"] = max(
                 (meas[f"hvac_reaZon{z}_CO2Zon_y"] for z in ZONES), default=float("nan")
             )
+            if record_step_kpis:
+                step_kpi = bop.kpi()
+                ener_tot = step_kpi.get("ener_tot")
+                row["kpi_ener_kWh"] = (
+                    float(ener_tot) * TOTAL_FLOOR_AREA_M2 if ener_tot is not None else ""
+                )
+                row["kpi_tdis"] = (
+                    float(step_kpi["tdis_tot"]) if step_kpi.get("tdis_tot") is not None else ""
+                )
+                row["kpi_idis"] = (
+                    float(step_kpi["idis_tot"]) if step_kpi.get("idis_tot") is not None else ""
+                )
             for p in LOG_POINTS:
                 row[p] = meas.get(p, "")
             rows.append(row)
@@ -313,6 +358,20 @@ def run(
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
             w.writerows(rows)
+        kpi_path = save_kpi_sidecar(
+            out_path,
+            kpi,
+            meta={
+                "controller": controller,
+                "period": period,
+                "price": price,
+                "step": step,
+                "days": days,
+                "floor_area_m2": TOTAL_FLOOR_AREA_M2,
+            },
+        )
+    else:
+        kpi_path = None
 
     if verbose:
         summarize(rows, step=step, high=high)
@@ -320,6 +379,8 @@ def run(
         print(json.dumps(kpi, indent=2))
         if out:
             print(f"\nLog written to {out}")
+            if kpi_path:
+                print(f"KPIs written to {kpi_path}")
 
     return rows, kpi
 

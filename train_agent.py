@@ -61,7 +61,16 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "boptestGymService"))
 
 from boptestGymEnv import BoptestGymEnv, NormalizedActionWrapper  # noqa: E402
-from main import Boptest, LOG_POINTS, OCC_END_H, OCC_START_H, ZONES, summarize  # noqa: E402
+from main import (  # noqa: E402
+    Boptest,
+    LOG_POINTS,
+    OCC_END_H,
+    OCC_START_H,
+    TOTAL_FLOOR_AREA_M2,
+    ZONES,
+    save_kpi_sidecar,
+    summarize,
+)
 
 URL = "http://127.0.0.1:8000"
 TESTCASE = "multizone_office_simple_air"
@@ -611,6 +620,7 @@ def _build_eval_row(
     oa_u: float,
     tsup_c: float,
     override_active: bool,
+    step_kpi: dict | None = None,
 ) -> dict:
     row = {
         "time": meas["time"],
@@ -623,6 +633,17 @@ def _build_eval_row(
             default=float("nan"),
         ),
     }
+    if step_kpi is not None:
+        ener_tot = step_kpi.get("ener_tot")
+        row["kpi_ener_kWh"] = (
+            float(ener_tot) * TOTAL_FLOOR_AREA_M2 if ener_tot is not None else ""
+        )
+        row["kpi_tdis"] = (
+            float(step_kpi["tdis_tot"]) if step_kpi.get("tdis_tot") is not None else ""
+        )
+        row["kpi_idis"] = (
+            float(step_kpi["idis_tot"]) if step_kpi.get("idis_tot") is not None else ""
+        )
     for point in LOG_POINTS:
         row[point] = meas.get(point, "")
     return row
@@ -679,6 +700,15 @@ def evaluate_and_log(model: SAC, env: gym.Env, csv_path: Path) -> tuple[float, d
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
+    kpi_path = save_kpi_sidecar(
+        csv_path,
+        kpis,
+        meta={
+            "controller": "sac_eval",
+            "step": getattr(env.unwrapped, "step_period", STEP_PERIOD),
+            "floor_area_m2": TOTAL_FLOOR_AREA_M2,
+        },
+    )
 
     print(f"\nEvaluation finished ({len(rows)} sim steps, {rl_steps} RL steps):")
     print(f"  Episode return : {total_reward:.3f}")
@@ -702,6 +732,8 @@ def evaluate_and_log(model: SAC, env: gym.Env, csv_path: Path) -> tuple[float, d
         )
     print(f"  BOPTEST KPIs   :\n{json.dumps(kpis, indent=2)}")
     print(f"  Eval CSV saved : {csv_path}")
+    if kpi_path:
+        print(f"  Eval KPIs saved: {kpi_path}")
     return total_reward, kpis
 
 
@@ -716,6 +748,7 @@ def run_sac_scenario(
     tsup_max_k: float = TSUP_MAX_K,
     gate_unoccupied: bool = True,
     out: str | Path | None = EVAL_CSV_PATH,
+    record_step_kpis: bool = False,
     verbose: bool = True,
 ) -> tuple[list[dict], dict]:
     """Evaluate a trained 2D [yOA, TSupSet] SAC checkpoint on a BOPTEST named scenario.
@@ -795,19 +828,14 @@ def run_sac_scenario(
             t = meas["time"]
             if t0 is None:
                 t0 = t - step
-            row = {
-                "time": t,
-                "boosting": int(override_active and oa_u > 0.5),
-                "oa_u": prev_oa,
-                "tsup_set_c": (tsup_k - 273.15) if override_active else "",
-                "override_active": int(override_active),
-                "co2_max": max(
-                    (meas[f"hvac_reaZon{z}_CO2Zon_y"] for z in ZONES),
-                    default=float("nan"),
-                ),
-            }
-            for point in LOG_POINTS:
-                row[point] = meas.get(point, "")
+            step_kpi = bop.kpi() if record_step_kpis else None
+            row = _build_eval_row(
+                meas,
+                oa_u=prev_oa,
+                tsup_c=(tsup_k - 273.15),
+                override_active=override_active,
+                step_kpi=step_kpi,
+            )
             rows.append(row)
             if t - t0 >= horizon:
                 break
@@ -823,6 +851,22 @@ def run_sac_scenario(
             writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             writer.writeheader()
             writer.writerows(rows)
+        kpi_path = save_kpi_sidecar(
+            out_path,
+            kpi,
+            meta={
+                "controller": "sac",
+                "model_path": str(model_path),
+                "period": period,
+                "price": price,
+                "step": step,
+                "days": days,
+                "gate_unoccupied": gate_unoccupied,
+                "floor_area_m2": TOTAL_FLOOR_AREA_M2,
+            },
+        )
+    else:
+        kpi_path = None
 
     if verbose:
         summarize(rows, step=step, high=DEFAULT_UPPER_CO2_PPM)
@@ -836,6 +880,8 @@ def run_sac_scenario(
         print(json.dumps(kpi, indent=2))
         if out:
             print(f"\nLog written to {out} ({time.time() - t0_wall:.0f} s wall)")
+            if kpi_path:
+                print(f"KPIs written to {kpi_path}")
 
     return rows, kpi
 

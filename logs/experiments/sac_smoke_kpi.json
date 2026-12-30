@@ -1,0 +1,22 @@
+{
+  "tdis_tot": 1.6612093374769166,
+  "idis_tot": 0.06338835050754882,
+  "ener_tot": 0.15285717844073715,
+  "cost_tot": 0.014368574773429291,
+  "emis_tot": 0.0521242978482914,
+  "pele_tot": 0.02810150933017647,
+  "pgas_tot": null,
+  "pdih_tot": null,
+  "time_rat": 9.219862350511127e-05,
+  "ener_kWh": 254.15012773498984,
+  "_meta": {
+    "controller": "sac",
+    "model_path": "C:\\Users\\alexe\\uni\\practical_work\\models\\sac_smoke",
+    "period": "peak_heat_day",
+    "price": "constant",
+    "step": 900,
+    "days": 3,
+    "gate_unoccupied": true,
+    "floor_area_m2": 1662.6640000000002
+  }
+}

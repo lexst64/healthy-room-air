@@ -1,0 +1,20 @@
+{
+  "tdis_tot": 11.835570350490515,
+  "idis_tot": 0,
+  "ener_tot": 1.7902829586394566,
+  "cost_tot": 0.1682865981121089,
+  "emis_tot": 0.6104864888960548,
+  "pele_tot": 0.03334236916573142,
+  "pgas_tot": null,
+  "pdih_tot": null,
+  "time_rat": 1.4368513139964748e-05,
+  "ener_kWh": 2976.639025143314,
+  "_meta": {
+    "controller": "baseline",
+    "period": "peak_heat_day",
+    "price": "constant",
+    "step": 900,
+    "days": 14,
+    "floor_area_m2": 1662.6640000000002
+  }
+}
